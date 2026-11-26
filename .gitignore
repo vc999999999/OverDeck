@@ -1,0 +1,9 @@
+# 构建产物
+build/
+tmp/
+
+# macOS
+.DS_Store
+
+# 设计草稿（源素材在 assets/）
+vibe_images/
