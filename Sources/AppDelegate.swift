@@ -1,23 +1,23 @@
 import AppKit
 import ApplicationServices
 
-/// 菜单栏应用主体：NSStatusItem + NSMenu、CGEvent tap、全局快捷键、权限联动
+/// 菜单栏应用主体：NSStatusItem + NSMenu、权限联动。
+/// 按键热键走 Carbon 系统级注册（HotKeys.swift）；
+/// 双击 ⌥ 存槽需要 tap 监听 flagsChanged；等槽号窗口内拦截裸数字（可拦截 tap）。
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var eventTap: CFMachPort?
     private var tapSource: CFRunLoopSource?
-    private var hotkeyMonitor: Any?
     private var pruneTimer: Timer?
 
-    private let dragSnapItem = NSMenuItem(title: "启用拖拽贴靠", action: #selector(toggleDragSnap), keyEquivalent: "")
-    private let lockAfterTileItem = NSMenuItem(title: "排列后整体锁定", action: #selector(toggleLockAfterTile), keyEquivalent: "")
-    private let collapseGroupItem = NSMenuItem(title: "整体收起", action: #selector(toggleGroupCollapsed), keyEquivalent: "h")
+    // 双击 ⌥ 检测：两次「纯 ⌥ 按下」间隔 < 0.4s 且期间无其他按键
+    private var lastOptionDown: CFAbsoluteTime = 0
+    private var optionClean = true
+
     private let managedAppsItem = NSMenuItem(title: "管理的应用", action: nil, keyEquivalent: "")
     private let managedAppsMenu = NSMenu(title: "管理的应用")
-    private let layoutItem = NSMenuItem(title: "布局", action: nil, keyEquivalent: "")
-    private let layoutMenu = NSMenu(title: "布局")
-    private let assignmentItem = NSMenuItem(title: "格子分配", action: nil, keyEquivalent: "")
-    private let assignmentMenu = NSMenu(title: "格子分配")
+    private let slotsItem = NSMenuItem(title: "剪切板槽位", action: nil, keyEquivalent: "")
+    private let slotsMenu = NSMenu(title: "剪切板槽位")
     private let permissionItem = NSMenuItem(title: "", action: #selector(openAccessibilitySettings), keyEquivalent: "")
     private var hintTimer: Timer?
 
@@ -28,13 +28,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Permissions.shared.onChange = { [weak self] trusted in
             guard let self else { return }
             if trusted {
+                HotKeys.shared.tileAction = { [weak self] in self?.tileGrid() }
+                HotKeys.shared.frontAction = { [weak self] in self?.bringGroupFront() }
+                HotKeys.shared.showHint = { [weak self] in self?.showHint($0) }
+                HotKeys.shared.start()
+                ClipboardSlots.shared.showHint = { [weak self] in self?.showHint($0) }
                 self.startEventTap()
-                self.startHotkeys()
-                CmdNumberHotKeys.shared.showHint = { [weak self] in self?.showHint($0) }
-                CmdNumberHotKeys.shared.start()
             } else {
+                HotKeys.shared.stop()
                 self.stopEventTap()
-                CmdNumberHotKeys.shared.stop()
             }
             self.refreshMenuState()
         }
@@ -43,25 +45,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 会拖住主线程（tap 回调也在主线程）。设短超时兜底，正常 App 毫秒级响应不受影响。
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
 
-        // 进程退出清理贴靠/锁定/放大记录；应用启动/退出时刷新「管理的应用」列表
+        // 应用退出清理格子占用；应用启动/退出时刷新「管理的应用」列表
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceCenter.addObserver(
-            self,
-            selector: #selector(appTerminated(_:)),
-            name: NSWorkspace.didTerminateApplicationNotification,
-            object: nil)
+            self, selector: #selector(appTerminated(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         workspaceCenter.addObserver(
-            self,
-            selector: #selector(appLaunchedOrTerminated(_:)),
-            name: NSWorkspace.didLaunchApplicationNotification,
-            object: nil)
+            self, selector: #selector(appLaunchedOrTerminated(_:)),
+            name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         workspaceCenter.addObserver(
-            self,
-            selector: #selector(appLaunched(_:)),
-            name: NSWorkspace.didLaunchApplicationNotification,
-            object: nil)
+            self, selector: #selector(appLaunched(_:)),
+            name: NSWorkspace.didLaunchApplicationNotification, object: nil)
 
-        // 定期弱校验，清掉已关闭窗口的记录
+        // 定期弱校验，清掉已关闭窗口的格子占用
         pruneTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
             AppState.shared.prune()
         }
@@ -102,87 +98,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            let image = Self.makeStatusIcon()
-            button.image = image
+            button.image = Self.makeStatusIcon()
             button.toolTip = "OverDeck"
         }
         let menu = NSMenu()
         menu.delegate = self
 
-        // 品牌头：名称 + 版本 + 一句话定位（禁用态，仅展示）
+        // 品牌头
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let brandItem = NSMenuItem(title: "OverDeck \(version)", action: nil, keyEquivalent: "")
         brandItem.isEnabled = false
         menu.addItem(brandItem)
-        let sloganItem = NSMenuItem(title: "一屏监工多个 Agent · ⌃1~9 直达放大", action: nil, keyEquivalent: "")
+        let sloganItem = NSMenuItem(title: "⌃G 排列 · ⌃1~9 放大 · ⌃` 前置 · ⌥⌥+N 存槽", action: nil, keyEquivalent: "")
         sloganItem.isEnabled = false
         menu.addItem(sloganItem)
         menu.addItem(.separator())
 
-        // 主操作区：排列 / 收起 / 还原
-        let tileItem = NSMenuItem(title: "一键网格排列", action: #selector(tileGrid), keyEquivalent: "g")
-        tileItem.keyEquivalentModifierMask = [.control, .option]
+        // 主操作
+        let tileItem = NSMenuItem(title: "一键网格排列　⌃G", action: #selector(tileGrid), keyEquivalent: "")
         tileItem.target = self
         tileItem.image = Self.menuSymbol("rectangle.3.group")
         menu.addItem(tileItem)
 
-        collapseGroupItem.keyEquivalentModifierMask = [.control, .option]
-        collapseGroupItem.target = self
-        collapseGroupItem.toolTip = "像最小化一个窗口一样收起/展开整个格子组"
-        menu.addItem(collapseGroupItem)
-
-        let restoreAllItem = NSMenuItem(title: "还原全部", action: #selector(restoreAllFrames), keyEquivalent: "r")
-        restoreAllItem.keyEquivalentModifierMask = [.control, .option, .shift]
-        restoreAllItem.target = self
-        restoreAllItem.image = Self.menuSymbol("arrow.counterclockwise")
-        restoreAllItem.toolTip = "所有排列/贴靠过的窗口回到原始位置，解除锁定"
-        menu.addItem(restoreAllItem)
+        let frontItem = NSMenuItem(title: "全部前置　⌃`", action: #selector(bringGroupFront), keyEquivalent: "")
+        frontItem.target = self
+        frontItem.toolTip = "⌃`：格子里所有窗口一起抬到最前（被聊天等其他窗口盖住时一键拉回），不改布局"
+        frontItem.image = Self.menuSymbol("square.3.layers.3d.top.filled")
+        menu.addItem(frontItem)
         menu.addItem(.separator())
 
-        // 配置子菜单
+        // 配置
         managedAppsItem.submenu = managedAppsMenu
         managedAppsItem.image = Self.menuSymbol("checklist")
         menu.addItem(managedAppsItem)
         refreshManagedAppsMenu()
 
-        layoutItem.submenu = layoutMenu
-        layoutItem.image = Self.menuSymbol("rectangle.split.3x1")
-        menu.addItem(layoutItem)
-        buildLayoutMenu()
-
-        assignmentItem.submenu = assignmentMenu
-        assignmentItem.image = Self.menuSymbol("number")
-        menu.addItem(assignmentItem)
-        refreshAssignmentMenu()
-        menu.addItem(.separator())
-
-        // 当前窗口操作（快捷键提示放 tooltip，⌃1~9 直达不占菜单项）
-        let lockItem = NSMenuItem(title: "锁定/解锁当前窗口", action: #selector(toggleSizeLock), keyEquivalent: "l")
-        lockItem.keyEquivalentModifierMask = [.control, .option]
-        lockItem.target = self
-        lockItem.toolTip = "⌃⌥L：锁定当前位置+尺寸，被挪走/改大小自动回贴；⌥ 拖动可豁免脱离"
-        lockItem.image = Self.menuSymbol("lock")
-        menu.addItem(lockItem)
-
-        let restoreItem = NSMenuItem(title: "还原当前窗口", action: #selector(restoreOriginalFrame), keyEquivalent: "r")
-        restoreItem.keyEquivalentModifierMask = [.control, .option]
-        restoreItem.target = self
-        restoreItem.toolTip = "⌃⌥R：回到第一次贴靠/排列前的原始位置和尺寸"
-        restoreItem.image = Self.menuSymbol("arrow.uturn.backward")
-        menu.addItem(restoreItem)
-
-        let unlockAllItem = NSMenuItem(title: "解锁全部窗口", action: #selector(unlockAllSizes), keyEquivalent: "")
-        unlockAllItem.target = self
-        unlockAllItem.image = Self.menuSymbol("lock.open")
-        menu.addItem(unlockAllItem)
-        menu.addItem(.separator())
-
-        // 功能开关
-        dragSnapItem.target = self
-        menu.addItem(dragSnapItem)
-        lockAfterTileItem.target = self
-        lockAfterTileItem.toolTip = "排列后锁定每格的位置+尺寸：被拖走/改大小自动回贴；拖拽时按住 ⌥ 可豁免脱离"
-        menu.addItem(lockAfterTileItem)
+        slotsItem.submenu = slotsMenu
+        slotsItem.image = Self.menuSymbol("doc.on.clipboard")
+        slotsItem.toolTip = "选中内容后双击 ⌥ + 槽号存入；⌃⌥1~9,0 粘贴对应槽"
+        menu.addItem(slotsItem)
         menu.addItem(.separator())
 
         // 权限状态
@@ -206,12 +160,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === assignmentMenu {
-            refreshAssignmentMenu()
+        if menu === slotsMenu {
+            refreshSlotsMenu()
             return
-        }
-        if menu === layoutMenu {
-            buildLayoutMenu()
         }
         if menu === managedAppsMenu {
             refreshManagedAppsMenu()
@@ -220,10 +171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshMenuState() {
-        dragSnapItem.state = AppState.shared.dragSnapEnabled ? .on : .off
-        lockAfterTileItem.state = AppState.shared.lockAfterTileEnabled ? .on : .off
-        collapseGroupItem.title = AppState.shared.groupCollapsed ? "整体展开" : "整体收起"
-        collapseGroupItem.image = Self.menuSymbol(AppState.shared.groupCollapsed ? "arrow.up.forward.square" : "minus.square")
         let trusted = Permissions.shared.isTrusted
         permissionItem.title = trusted ? "辅助功能权限已授权" : "⚠️ 需要辅助功能权限（点击去授权）"
         permissionItem.image = Self.menuSymbol(trusted ? "checkmark.shield" : "exclamationmark.shield")
@@ -255,177 +202,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         managedAppsMenu.addItem(refreshItem)
     }
 
-    // MARK: - 布局预设子菜单
+    // MARK: - 剪切板槽位子菜单
 
-    private func buildLayoutMenu() {
-        layoutMenu.removeAllItems()
-        for preset in AppState.LayoutPreset.allCases {
-            let item = NSMenuItem(title: preset.title, action: #selector(selectLayout(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.rawValue
-            item.state = AppState.shared.layoutPreset == preset ? .on : .off
-            if preset.isSeamless {
-                item.toolTip = "gap=0、边距=0，格子精确切分屏幕，相邻窗口边框像素级贴合（拼接大屏）"
-            }
-            layoutMenu.addItem(item)
-        }
-        // 无缝布局读回偏差：个别 App 最小尺寸限制导致贴不齐 → 逐条说明是哪个 App
-        let misfits = AppState.shared.tileMisfits
-        if !misfits.isEmpty {
-            layoutMenu.addItem(.separator())
-            let header = NSMenuItem(title: "⚠️ 以下应用有窗口尺寸限制，无法完全贴合：", action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            layoutMenu.addItem(header)
-            for misfit in misfits {
-                let item = NSMenuItem(title: misfit.summary, action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                layoutMenu.addItem(item)
-            }
-        }
-    }
-
-    @objc private func selectLayout(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let preset = AppState.LayoutPreset(rawValue: raw) else { return }
-        AppState.shared.layoutPreset = preset
-        buildLayoutMenu()
-        // 已有排列 → 立即按新布局重排（不抢焦点）
-        if AppState.shared.gridCellCount > 0 {
-            GridTiler.tile()
-        }
-    }
-
-    // MARK: - 格子分配子菜单
-
-    private func refreshAssignmentMenu() {
-        assignmentMenu.removeAllItems()
-        let assignment = AppState.shared.gridAssignment
-        // 已分配的应用（去重，按格子序号），供各号位子菜单列出
-        let assignedIDs = assignment.sorted { $0.key < $1.key }.map { $0.value }
-        var seenAssigned = Set<String>()
-        let assignedUnique = assignedIDs.filter { seenAssigned.insert($0).inserted }
-        // 已勾选应用（勾选顺序），未分配的排后面
-        let selectedOrder = ManagedApps.shared.selectedOrder
-        let candidates = assignedUnique + selectedOrder.filter { !seenAssigned.contains($0) }
-
-        for cellIndex in 0..<4 {
-            let number = cellIndex + 1
-            let assignedID = assignment[cellIndex]
+    private func refreshSlotsMenu() {
+        slotsMenu.removeAllItems()
+        let slots = ClipboardSlots.shared.slots
+        for (index, text) in slots.enumerated() {
+            let number = index + 1
+            let key = number == 10 ? "0" : "\(number)"
             let title: String
-            if let assignedID {
-                title = "\(number)号位: \(ManagedApps.shared.displayName(for: assignedID))"
+            if let text {
+                let flat = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+                let preview = flat.count > 40 ? String(flat.prefix(40)) + "…" : flat
+                title = "\(number). \(preview)"
             } else {
-                title = "\(number)号位: （按勾选顺序）"
+                title = "\(number). （空）"
             }
-            let cellItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            let submenu = NSMenu(title: title)
-            let emptyItem = NSMenuItem(title: "空（按勾选顺序填充）", action: #selector(assignCell(_:)), keyEquivalent: "")
-            emptyItem.target = self
-            emptyItem.representedObject = ["cell": cellIndex] as NSDictionary
-            emptyItem.state = assignedID == nil ? .on : .off
-            submenu.addItem(emptyItem)
-            if !candidates.isEmpty {
-                submenu.addItem(.separator())
-            }
-            for bundleID in candidates {
-                let item = NSMenuItem(title: ManagedApps.shared.displayName(for: bundleID),
-                                      action: #selector(assignCell(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = ["cell": cellIndex, "bundleID": bundleID] as NSDictionary
-                item.state = assignedID == bundleID ? .on : .off
-                submenu.addItem(item)
-            }
-            cellItem.submenu = submenu
-            assignmentMenu.addItem(cellItem)
+            let item = NSMenuItem(title: title, action: text == nil ? nil : #selector(pasteSlot(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = number
+            item.toolTip = "双击⌥+\(key) 存入 · ⌃⌥\(key) 粘贴"
+            slotsMenu.addItem(item)
         }
-        assignmentMenu.addItem(.separator())
-        let clearItem = NSMenuItem(title: "清除全部分配", action: #selector(clearAllAssignments), keyEquivalent: "")
-        clearItem.target = self
-        assignmentMenu.addItem(clearItem)
-        let hint = NSMenuItem(title: "改完按 ⌃⌥G 重新排列生效", action: nil, keyEquivalent: "")
-        hint.isEnabled = false
-        assignmentMenu.addItem(hint)
+        if slots.contains(where: { $0 != nil }) {
+            slotsMenu.addItem(.separator())
+            let clearItem = NSMenuItem(title: "清空全部槽位", action: #selector(clearSlots), keyEquivalent: "")
+            clearItem.target = self
+            slotsMenu.addItem(clearItem)
+        }
     }
 
-    @objc private func assignCell(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? NSDictionary,
-              let cellIndex = info["cell"] as? Int else { return }
-        let bundleID = info["bundleID"] as? String
-        AppState.shared.assignCell(cellIndex, bundleID: bundleID)
-        refreshAssignmentMenu()
+    @objc private func pasteSlot(_ sender: NSMenuItem) {
+        guard let number = sender.representedObject as? Int else { return }
+        // 菜单点击会抢焦点：延迟一拍让菜单关闭、焦点回到原 App 再贴
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            ClipboardSlots.shared.paste(slot: number)
+        }
     }
 
-    @objc private func clearAllAssignments() {
-        for cellIndex in AppState.shared.gridAssignment.keys {
-            AppState.shared.assignCell(cellIndex, bundleID: nil)
-        }
-        refreshAssignmentMenu()
+    @objc private func clearSlots() {
+        ClipboardSlots.shared.clear()
     }
 
     // MARK: - 菜单动作
-
-    @objc private func toggleDragSnap() {
-        AppState.shared.dragSnapEnabled.toggle()
-        if !AppState.shared.dragSnapEnabled {
-            DragSnapController.shared.cancel()
-        }
-        refreshMenuState()
-    }
-
-    @objc private func toggleSizeLock() {
-        SizeLockManager.shared.toggleLockForFocusedWindow()
-    }
-
-    @objc private func restoreOriginalFrame() {
-        guard let window = WindowAX.focusedWindow(),
-              let record = AppState.shared.snapRecord(for: window) else { return }
-        ZoomManager.shared.forget(forKey: WindowAX.key(for: window))
-        WindowAX.setFrame(record.originalFrame, of: window)
-        SizeLockManager.shared.retargetIfLocked(element: window, frame: record.originalFrame)
-        AppState.shared.removeSnap(forKey: WindowAX.key(for: window))
-    }
-
-    @objc private func unlockAllSizes() {
-        SizeLockManager.shared.unlockAll()
-    }
 
     @objc private func toggleManagedApp(_ sender: NSMenuItem) {
         guard let bundleID = sender.representedObject as? String else { return }
         ManagedApps.shared.toggle(bundleID)
         sender.state = ManagedApps.shared.isSelected(bundleID) ? .on : .off
-        refreshAssignmentMenu()
     }
 
     @objc private func refreshAppList() {
         refreshManagedAppsMenu()
     }
 
-    @objc private func toggleLockAfterTile() {
-        AppState.shared.lockAfterTileEnabled.toggle()
-        refreshMenuState()
-    }
-
     @objc private func tileGrid() {
-        let count = GridTiler.tile()
-        if count == 0 {
+        if GridTiler.tile() == 0 {
             showHint("先在菜单里勾选应用")
-            return
-        }
-        let misfits = AppState.shared.tileMisfits
-        if !misfits.isEmpty {
-            showHint("⚠️ \(misfits.map { $0.name }.joined(separator: "、")) 有尺寸限制贴不齐，详见「布局」菜单")
         }
     }
 
-    @objc private func toggleGroupCollapsed() {
-        if GridTiler.toggleGroupCollapsed() == nil {
-            showHint("先按 ⌃⌥G 排列格子")
+    @objc private func bringGroupFront() {
+        if !GridTiler.bringGroupToFront() {
+            showHint("先按 ⌃G 排列格子")
         }
-        refreshMenuState()
-    }
-
-    @objc private func restoreAllFrames() {
-        GridTiler.restoreAll()
     }
 
     /// 状态栏图标旁短暂显示提示文字，2 秒后恢复
@@ -455,32 +295,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let bundleID = app.bundleIdentifier,
               ManagedApps.shared.isSelected(bundleID),
-              AppState.shared.gridCellCount > 0,
-              // 整体收起中不打扰（展开时 tile 自然会把它补进来）
-              !AppState.shared.groupCollapsed else { return }
+              AppState.shared.gridCellCount > 0 else { return }
         autoTileWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.autoTileWork = nil
-            guard AppState.shared.gridCellCount > 0, !AppState.shared.groupCollapsed else { return }
-            // mainWindow 会顺带取消最小化：收起态下不能碰（上面已挡，这里兜 debounce 期间的状态变化）
-            guard !AppState.shared.groupCollapsed,
+            guard AppState.shared.gridCellCount > 0,
                   GridTiler.mainWindow(of: app) != nil else { return }
             GridTiler.tile()
-            }
+        }
         autoTileWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
-    /// launch/terminate 通知风暴时合并刷新（0.2s debounce），避免连环全量重建菜单与卡片
+    /// launch/terminate 通知风暴时合并刷新（0.2s debounce）
     private var appListRefreshWork: DispatchWorkItem?
     private func scheduleAppListRefresh() {
         appListRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.appListRefreshWork = nil
             self?.refreshManagedAppsMenu()
-            self?.refreshAssignmentMenu()
-            }
+        }
         appListRefreshWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
@@ -494,8 +329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    /// 系统设置的隐私扩展在授予屏幕录制权限后会发 quit AppleEvent 要求 App 重启生效。
-    /// 默认行为是退出不再拉起 → 这里自动重启自己（open bundle 后 exit），权限即刻生效。
+    /// 系统设置的隐私扩展可能发 quit AppleEvent 要求 App 重启生效。
+    /// 默认行为是退出不再拉起 → 这里自动重启自己，权限即刻生效。
     /// 用户从菜单主动退出时不重启。
     private var userInitiatedQuit = false
 
@@ -519,68 +354,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scheduleAppListRefresh()
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let pid = app.processIdentifier
-        AppState.shared.removeSnaps(forPID: pid)
-        SizeLockManager.shared.cleanup(pid: pid)
+        AppState.shared.removeOccupants(forPID: pid)
         ZoomManager.shared.cleanup(pid: pid)
     }
 
-    // MARK: - 全局快捷键 ⌃⌥L / ⌃⌥R / ⌃⌥G / ⌃⌥H / ⌃⌥⇧R / ⌃⌥⇧方向键（⌃1~9 见 HotKeys.swift）
+    // MARK: - CGEvent tap（双击 ⌥ 检测 + 等槽号窗口内拦截数字）
 
-    private func startHotkeys() {
-        guard hotkeyMonitor == nil else { return }
-        hotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let key = event.charactersIgnoringModifiers?.lowercased()
-            if flags == [.control, .option, .shift] {
-                if key == "r" {
-                    GridTiler.restoreAll()
-                    return
-                }
-                // ⌃⌥⇧←→↑↓ 交换相邻格子（方向键与字母 R 不冲突）
-                let direction: GridTiler.SwapDirection?
-                switch event.keyCode {
-                case 123: direction = .left
-                case 124: direction = .right
-                case 125: direction = .down
-                case 126: direction = .up
-                default: direction = nil
-                }
-                if let direction {
-                    if !GridTiler.swapFocusedCell(direction) {
-                        self.showHint("没有可交换的相邻格子")
-                    }
-                }
-                return
-            }
-            guard flags == [.control, .option] else { return }
-            switch key {
-            case "l":
-                SizeLockManager.shared.toggleLockForFocusedWindow()
-            case "r":
-                self.restoreOriginalFrame()
-            case "g":
-                self.tileGrid()
-            case "h":
-                // ⌃⌥H 整体收起/展开（与系统 ⌘H 不冲突）
-                self.toggleGroupCollapsed()
-            default:
-                break
-            }
-        }
-    }
-
-    // MARK: - CGEvent tap（listenOnly，鼠标事件分发）
+    /// 主键盘区数字 keyCode → 槽号（0 键 = 10 号槽）
+    private static let slotKeyCodes: [Int64: Int] = [
+        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9, 29: 10,
+    ]
 
     private func startEventTap() {
         guard eventTap == nil else { return }
         let mask: CGEventMask =
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.leftMouseDragged.rawValue) |
-            (1 << CGEventType.leftMouseUp.rawValue)
+            (1 << CGEventType.flagsChanged.rawValue) |
+            (1 << CGEventType.keyDown.rawValue)
+        // defaultTap（可拦截）：等槽号窗口内吞掉数字键，不让它进前台输入框；
+        // 其余时刻全部原样放行，行为与 listenOnly 无异
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap,
                                           place: .headInsertEventTap,
-                                          options: .listenOnly,
+                                          options: .defaultTap,
                                           eventsOfInterest: mask,
                                           callback: eventTapCallback,
                                           userInfo: nil) else {
@@ -597,46 +391,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopEventTap() {
         guard let tap = eventTap else { return }
         CGEvent.tapEnable(tap: tap, enable: false)
-        // 必须移除创建时注册的那个 source：新建 source 再 remove 是空操作，
-        // 旧 source 会一直挂在 runloop 上，重新授权后叠加重复 tap
         if let source = tapSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             tapSource = nil
         }
         eventTap = nil
-        DragSnapController.shared.cancel()
     }
 
-    fileprivate func handleTapEvent(type: CGEventType, event: CGEvent) {
-        // tap 被系统禁用（超时/用户输入干扰）时重新启用
+    /// 返回 false = 吞掉该事件（仅等槽号窗口内的裸数字）
+    fileprivate func handleTapEvent(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
-            DragSnapController.shared.cancel()
-            return
+            return true
         }
-        let p = event.location // CG 全局坐标，左上原点
         switch type {
-        case .leftMouseDown:
-            DragSnapController.shared.handleMouseDown(at: p)
-        case .leftMouseDragged:
-            DragSnapController.shared.handleMouseDragged(at: p)
-        case .leftMouseUp:
-            DragSnapController.shared.handleMouseUp(at: p)
+        case .flagsChanged:
+            let flags = event.flags
+            let others: CGEventFlags = [.maskCommand, .maskControl, .maskShift]
+            // 只认「纯 ⌥ 按下」：带其他修饰键的组合（如 ⌃⌥数字取槽）不算
+            if flags.contains(.maskAlternate), flags.intersection(others).isEmpty {
+                let now = CFAbsoluteTimeGetCurrent()
+                if optionClean, lastOptionDown > 0, now - lastOptionDown < 0.4 {
+                    lastOptionDown = 0
+                    ClipboardSlots.shared.beginSlotSelection()
+                } else {
+                    lastOptionDown = now
+                    optionClean = true
+                }
+            }
+        case .keyDown:
+            let flags = event.flags
+            let modifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+            // 等槽号窗口内的裸数字 → 作为槽号吞掉（含我们合成 ⌘C 之外的所有裸数字）
+            if ClipboardSlots.shared.isAwaitingSlot {
+                let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                if flags.intersection(modifiers).isEmpty, let slot = Self.slotKeyCodes[keyCode] {
+                    ClipboardSlots.shared.capture(toSlot: slot)
+                    return false
+                }
+                // 窗口内按了别的键 → 取消本次存槽，事件放行
+                ClipboardSlots.shared.cancelSlotSelection()
+            }
+            // 任何按键打断双击判定（⌥ 按住时打字产生特殊字符也会走这里）
+            optionClean = false
         default:
             break
         }
+        return true
     }
 }
 
-/// C 函数指针回调：不能捕获上下文，listenOnly 直接走单例链路
+/// C 函数指针回调：不能捕获上下文，走 delegate；返回 nil 吞掉事件
 private func eventTapCallback(proxy: CGEventTapProxy,
                               type: CGEventType,
                               event: CGEvent,
                               refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     if let delegate = NSApp.delegate as? AppDelegate {
-        delegate.handleTapEvent(type: type, event: event)
+        if !delegate.handleTapEvent(type: type, event: event) {
+            return nil
+        }
     }
     return Unmanaged.passUnretained(event)
 }
