@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let managedAppsMenu = NSMenu(title: "管理的应用")
     private let slotsItem = NSMenuItem(title: "剪切板槽位", action: nil, keyEquivalent: "")
     private let slotsMenu = NSMenu(title: "剪切板槽位")
-    private let agentStatusItem = NSMenuItem(title: "agent 状态监测", action: #selector(toggleAgentStatus), keyEquivalent: "")
+    private let agentStatusItem = NSMenuItem(title: "Touch Bar 状态显示", action: #selector(toggleAgentStatus), keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "", action: #selector(openAccessibilitySettings), keyEquivalent: "")
     private var hintTimer: Timer?
 
@@ -37,9 +37,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.startEventTap()
                 // agent 状态监测：菜单栏状态点（常驻）+ Touch Bar（前台时）
                 if AppState.shared.agentStatusEnabled {
-                    AgentStatusDisplay.shared.redrawStatusItem = { [weak self] in
-                        self?.redrawStatusIcon()
-                    }
                     AgentStatusDisplay.shared.start()
                 }
             } else {
@@ -74,20 +71,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 菜单
 
-    /// 品牌菜单栏图标：2x2 圆角格子（左上实心 = 1 号位），右侧可跟 agent 状态点。
-    /// 无状态点时走 template 自动适配深浅色；带状态点时彩色绘制（黄/绿/灰）。
-    private static func makeStatusIcon(states: [AgentActivity.State] = []) -> NSImage {
-        let iconSide: CGFloat = 18
-        let dotSize: CGFloat = 5
-        let dotSpacing: CGFloat = 3
-        let dotsWidth = states.isEmpty ? 0
-            : 4 + CGFloat(states.count) * dotSize + CGFloat(states.count - 1) * dotSpacing
-        let size = NSSize(width: iconSide + dotsWidth, height: iconSide)
+    /// 品牌菜单栏图标：2x2 圆角格子，左上格实心（= 1 号位/放大中的焦点格），
+    /// 其余描边（= 待命格子）。template 渲染自动适配深浅色菜单栏。
+    private static func makeStatusIcon() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             let cell: CGFloat = 7
             let gap: CGFloat = 2
             let inset: CGFloat = 1
-            let ink: NSColor = states.isEmpty ? .black : .labelColor
             for row in 0..<2 {
                 for col in 0..<2 {
                     let rect = NSRect(x: inset + CGFloat(col) * (cell + gap),
@@ -95,37 +86,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                       width: cell, height: cell)
                     let path = NSBezierPath(roundedRect: rect, xRadius: 1.8, yRadius: 1.8)
                     if row == 0 && col == 0 {
-                        ink.setFill()
+                        NSColor.black.setFill()
                         path.fill()
                     } else {
-                        ink.setStroke()
+                        NSColor.black.setStroke()
                         path.lineWidth = 1.3
                         path.stroke()
                     }
                 }
             }
-            var x = iconSide + 4
-            let y = (iconSide - dotSize) / 2
-            for state in states {
-                AgentDotsView.color(for: state).setFill()
-                NSBezierPath(ovalIn: NSRect(x: x, y: y, width: dotSize, height: dotSize)).fill()
-                x += dotSize + dotSpacing
-            }
             return true
         }
-        image.isTemplate = states.isEmpty
+        image.isTemplate = true
         return image
     }
 
-    /// 重画菜单栏图标（状态采样变化时调用）
-    private func redrawStatusIcon() {
-        let states = AgentStatusDisplay.shared.isActive
-            ? AgentStatusDisplay.shared.orderedStates() : []
-        statusItem.button?.image = Self.makeStatusIcon(states: states)
-    }
-
     private func setupMenu() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
             button.image = Self.makeStatusIcon()
             button.toolTip = "OverDeck"
@@ -168,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(slotsItem)
 
         agentStatusItem.target = self
-        agentStatusItem.toolTip = "菜单栏图标右侧 + Touch Bar（OverDeck 前台时）显示各 agent 状态点：黄=正在跑、绿=空闲等你、灰=已退出。CPU 启发式判定"
+        agentStatusItem.toolTip = "Touch Bar 显示各 agent 卡片（图标+名称+状态）：黄=正在跑、绿=空闲等你、灰=已退出。CPU 启发式判定；无 Touch Bar 的机器无效果"
         menu.addItem(agentStatusItem)
         menu.addItem(.separator())
 
@@ -293,14 +270,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleAgentStatus() {
         AppState.shared.agentStatusEnabled.toggle()
         if AppState.shared.agentStatusEnabled {
-            AgentStatusDisplay.shared.redrawStatusItem = { [weak self] in
-                self?.redrawStatusIcon()
-            }
             AgentStatusDisplay.shared.start()
         } else {
             AgentStatusDisplay.shared.stop()
         }
-        redrawStatusIcon()
         refreshMenuState()
     }
 
@@ -325,8 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hintTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.statusItem.button?.title = ""
-            self.statusItem.length = NSStatusItem.variableLength
-            self.redrawStatusIcon()
+            self.statusItem.length = NSStatusItem.squareLength
             self.hintTimer = nil
         }
     }
