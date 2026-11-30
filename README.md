@@ -55,6 +55,26 @@ macOS 本地自用 + 开源（MIT）。不占 Dock、不联网、只要辅助功
 - 菜单「剪切板槽位」可查看各槽预览、点击粘贴、一键清空。
 - 仅内存存储，重启清空。密码框等拒绝合成事件的位置贴不进属系统限制。
 
+### 5. agent 状态监测（菜单栏 + Touch Bar）
+
+勾选应用后自动持续监测各 agent 的运行状态，两处同时显示：
+
+- **菜单栏**：OverDeck 图标右侧跟 N 个状态点，任何 App 前台都常驻可见。
+- **Touch Bar**（有 Touch Bar 的机型）：每个 agent 一张卡片 —— 序号 + 应用图标 + 名称 + 状态点；
+  正在跑的卡片黄色描边高亮。序号对应 ⌃1~9 直达键。
+
+状态含义：🟡 **正在跑** / 🟢 **空闲，可能在等你输入** / ⚪ **已退出**。
+
+判定方式是 **CPU 启发式**（零新权限）：每 1.5s 采样各进程 CPU 时间增量，
+核占用 >12% 判「正在跑」，连续 2 次低采样才判「空闲」（防抖，避免生成中的短暂停顿误报）。
+这是启发式——渲染动画/索引也吃 CPU，可能误判；但「停下来等我了」这个信号较可靠。
+
+菜单「agent 状态监测」可整体开关（默认开）。无 Touch Bar 的机器只有菜单栏那一路，功能照常。
+
+> Touch Bar 实现说明：macOS 26 上 Control Strip 私有注入已失效，常规 `NSApp.touchBar`
+> 只在 App 前台显示；本工具走私有类方法 `presentSystemModalTouchBar:systemTrayItemIdentifier:`
+> 系统模态呈现，实现常驻显示（Pock/MTMR 同款路径）。无 Touch Bar 的机器该 selector 不响应，静默跳过。
+
 ## 快捷键总表
 
 | 键 | 功能 |
@@ -68,7 +88,7 @@ macOS 本地自用 + 开源（MIT）。不占 Dock、不联网、只要辅助功
 按键热键走 Carbon 系统级注册，任何 App 前台都生效；双击 ⌥ + 槽号由可拦截 tap 检测（槽号数字不进输入框）。
 避开 ⌘数字（切标签）、⌥数字（特殊字符）、⌃F（光标右移）、⌘⌘（IDE/听写占用）。
 
-菜单：品牌头 → 排列/前置 → 管理的应用/剪切板槽位 → 权限状态 → 退出。
+菜单：品牌头 → 排列/前置 → 管理的应用/剪切板槽位/agent 状态监测 → 权限状态 → 退出。
 
 ## 权限（仅辅助功能）
 
@@ -105,7 +125,9 @@ bash scripts/make-dmg.sh      # 编译 + 打包 DMG，产物 build/OverDeck-<版
 - 个别 App 有最小窗口尺寸限制，小格子可能贴不到目标尺寸。
 - 双击 ⌥ 存槽依赖合成 ⌘C：无选中内容时不存（状态栏提示）；
   个别拒绝合成键盘事件的 App（密码框等）存/贴可能失效。
-- 使用私有 API `_AXUIElementGetWindow`（本地自用，不上架，无沙盒）。
+- agent 状态是 CPU 启发式推断，不是 App 上报的真实状态，会有误判。
+- Touch Bar 常驻依赖私有类方法，未来 macOS 版本可能失效（失效时菜单栏那路不受影响）。
+- 使用私有 API `_AXUIElementGetWindow` 与 Touch Bar 私有呈现（本地自用，不上架，无沙盒）。
 
 ## 代码结构
 
@@ -121,7 +143,9 @@ Sources/
   ClipboardSlots.swift    编号剪切板槽位：固定 10 槽 + 合成 ⌘C/⌘V
   Frontmost.swift         activate + frame 就绪等待时序
   ManagedApps.swift       管理的应用勾选（勾选顺序持久化）
-  AppState.swift          网格格子映射 + 旧设置迁移
+  AgentActivity.swift     agent CPU 采样 → 忙/闲/退出状态判定
+  AgentStatusDisplay.swift 状态显示：菜单栏状态点 + Touch Bar 卡片（系统模态呈现）
+  AppState.swift          网格格子映射 + 开关 + 旧设置迁移
   Trace.swift             性能打点（OVERDECK_TRACE=1 开启）
 Tests/
   main.swift              单测：网格几何 + 槽位语义 + 放大缩回

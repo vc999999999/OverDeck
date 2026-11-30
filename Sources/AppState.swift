@@ -19,6 +19,11 @@ final class AppState {
         UserDefaults.standard.set(true, forKey: marker)
     }
 
+    /// agent 状态监测（默认开）：菜单栏状态点常驻 + Touch Bar（OverDeck 前台时）
+    var agentStatusEnabled = UserDefaults.standard.object(forKey: "AgentStatusEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(agentStatusEnabled, forKey: "AgentStatusEnabled") }
+    }
+
     // MARK: - 网格格子映射（⌃1~9 直达）
 
     /// 一个格子：目标 frame + 占用窗口（nil = 空格）。
