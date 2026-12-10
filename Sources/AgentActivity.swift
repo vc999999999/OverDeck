@@ -34,6 +34,10 @@ final class AgentActivity {
     private var idleStreak: [String: Int] = [:]
 
     func start() {
+        if AppState.shared.openCodeSignalEnabled {
+            OpenCodeStatus.shared.onChange = { [weak self] in self?.onChange?() }
+            OpenCodeStatus.shared.start()
+        }
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.sample()
@@ -44,6 +48,8 @@ final class AgentActivity {
     func stop() {
         timer?.invalidate()
         timer = nil
+        OpenCodeStatus.shared.stop()
+        OpenCodeStatus.shared.onChange = nil
     }
 
     private func sample() {
