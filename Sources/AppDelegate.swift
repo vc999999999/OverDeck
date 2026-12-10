@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let slotsItem = NSMenuItem(title: "剪切板槽位", action: nil, keyEquivalent: "")
     private let slotsMenu = NSMenu(title: "剪切板槽位")
     private let agentStatusItem = NSMenuItem(title: "Touch Bar 状态显示", action: #selector(toggleAgentStatus), keyEquivalent: "")
+    private let openCodeSignalItem = NSMenuItem(title: "OpenCode 原生信号", action: #selector(toggleOpenCodeSignal), keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "", action: #selector(openAccessibilitySettings), keyEquivalent: "")
     private var hintTimer: Timer?
 
@@ -145,8 +146,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(slotsItem)
 
         agentStatusItem.target = self
-        agentStatusItem.toolTip = "Touch Bar 显示各 agent 卡片（图标+名称+状态）：黄=正在跑、绿=空闲等你、灰=已退出。CPU 启发式判定；无 Touch Bar 的机器无效果"
+        agentStatusItem.toolTip = "Touch Bar 显示各 agent 卡片（图标+名称+状态）。默认 CPU 启发式判定；无 Touch Bar 的机器无效果"
         menu.addItem(agentStatusItem)
+
+        openCodeSignalItem.target = self
+        openCodeSignalItem.toolTip = "OpenCode 卡片改用本机后台服务的原生事件判态（跑/闲/等授权/完成/失败/未知），其余应用仍用 CPU 估算。需要 OpenCode 桌面版后台服务在运行"
+        menu.addItem(openCodeSignalItem)
         menu.addItem(.separator())
 
         // 权限状态
@@ -182,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshMenuState() {
         agentStatusItem.state = AppState.shared.agentStatusEnabled ? .on : .off
+        openCodeSignalItem.state = AppState.shared.openCodeSignalEnabled ? .on : .off
         let trusted = Permissions.shared.isTrusted
         permissionItem.title = trusted ? "辅助功能权限已授权" : "⚠️ 需要辅助功能权限（点击去授权）"
         permissionItem.image = Self.menuSymbol(trusted ? "checkmark.shield" : "exclamationmark.shield")
@@ -273,6 +279,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AgentStatusDisplay.shared.start()
         } else {
             AgentStatusDisplay.shared.stop()
+        }
+        refreshMenuState()
+    }
+
+    @objc private func toggleOpenCodeSignal() {
+        AppState.shared.openCodeSignalEnabled.toggle()
+        // 重启采样链：AgentActivity.start/stop 按开关接管 OpenCodeStatus 生命周期
+        if AppState.shared.agentStatusEnabled {
+            AgentActivity.shared.stop()
+            AgentActivity.shared.start()
         }
         refreshMenuState()
     }

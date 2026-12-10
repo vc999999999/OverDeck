@@ -55,9 +55,54 @@ expect(!ClipboardSlots.shared.isAwaitingSlot, "取消等槽号窗口")
 ClipboardSlots.shared.clear()
 expect(ClipboardSlots.shared.slots.allSatisfy { $0 == nil }, "清空槽位")
 
-// MARK: - 3. 放大/缩回（自建测试窗口，app.run() 驱动）
+// MARK: - 3. OpenCode 原生信号状态机（直接驱动事件映射，不走网络）
 
-print("[3] 放大/缩回")
+print("[3] OpenCode 原生信号")
+func ocEvent(_ type: String, _ data: [String: Any]) -> [String: Any] {
+    ["type": type, "data": data]
+}
+let oc = OpenCodeStatus.shared
+expect(oc.state == .unavailable, "初始未连接 → 不可用")
+oc.handleEvent(ocEvent("session.execution.started", ["sessionID": "s1"]))
+expect(oc.state == .busy, "execution.started → 运行中")
+oc.handleEvent(ocEvent("permission.asked", ["sessionID": "s1", "id": "p1"]))
+expect(oc.state == .waiting, "permission.asked → 等待授权（快照仍 running 也不误判）")
+oc.handleEvent(ocEvent("permission.replied", ["sessionID": "s1", "requestID": "p1"]))
+expect(oc.state == .busy, "permission.replied → 回到运行中")
+oc.handleEvent(ocEvent("session.execution.succeeded", ["sessionID": "s1"]))
+expect(oc.state == .idle, "execution.succeeded → 空闲（不补报成败）")
+expect(oc.lastOutcome?.failed == false, "succeeded 记录完成闪现")
+oc.handleEvent(ocEvent("session.execution.started", ["sessionID": "s1"]))
+oc.handleEvent(ocEvent("session.execution.failed", ["sessionID": "s1", "error": ["type": "provider.no-route"]]))
+expect(oc.state == .idle, "execution.failed → 空闲")
+expect(oc.lastOutcome?.failed == true, "failed 记录失败闪现")
+// 子会话独立活跃：父会话先结束，子会话还在跑 → 仍 busy
+oc.handleEvent(ocEvent("session.execution.started", ["sessionID": "parent"]))
+oc.handleEvent(ocEvent("session.execution.started", ["sessionID": "child"]))
+oc.handleEvent(ocEvent("session.execution.succeeded", ["sessionID": "parent"]))
+expect(oc.state == .busy, "父会话先结束、子会话在跑 → 仍运行中")
+let outcomeBeforeInterrupt = oc.lastOutcome?.at
+oc.handleEvent(ocEvent("session.execution.interrupted", ["sessionID": "child"]))
+expect(oc.state == .idle, "interrupted 也清活跃")
+expect(oc.lastOutcome?.at == outcomeBeforeInterrupt && oc.lastOutcome?.failed == false,
+       "interrupted 不覆盖成败闪现")
+// 子会话挂起权限 → 等待授权
+oc.handleEvent(ocEvent("permission.asked", ["sessionID": "child", "id": "p2"]))
+expect(oc.state == .waiting, "子会话等授权 → 等待授权")
+oc.handleEvent(ocEvent("permission.rejected", ["sessionID": "child", "requestID": "p2"]))
+expect(oc.state == .idle, "permission.rejected 清挂起")
+// CardState 映射与呈现
+expect(CardState(native: .unknown) == .unknown && CardState(native: .unavailable) == .unavailable,
+       "原生未知/无服务独立成态（不映射为空闲）")
+expect(CardState(cpu: .busy) == .busy && CardState(cpu: .idle) == .idle && CardState(cpu: .gone) == .gone,
+       "CPU 三态映射不变")
+expect(CardState.waiting.label == "等授权" && CardState.unknown.label == "未知", "状态文字")
+oc.stop()
+expect(oc.state == .unavailable, "stop → 不可用")
+
+// MARK: - 4. 放大/缩回（自建测试窗口，app.run() 驱动）
+
+print("[4] 放大/缩回")
 setbuf(stdout, nil)
 
 let app = NSApplication.shared

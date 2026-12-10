@@ -24,6 +24,11 @@ final class AppState {
         didSet { UserDefaults.standard.set(agentStatusEnabled, forKey: "AgentStatusEnabled") }
     }
 
+    /// OpenCode 原生状态信号（可选，默认关）：开启后 OpenCode 卡片用服务事件判态，其余应用仍走 CPU 估算
+    var openCodeSignalEnabled = UserDefaults.standard.object(forKey: "OpenCodeSignalEnabled") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(openCodeSignalEnabled, forKey: "OpenCodeSignalEnabled") }
+    }
+
     // MARK: - 网格格子映射（⌃1~9 直达）
 
     /// 一个格子：目标 frame + 占用窗口（nil = 空格）。
